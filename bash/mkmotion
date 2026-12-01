@@ -1,0 +1,122 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+name="${1:?usage: mkmotion <project-name>}"
+[ ! -e "$name" ] || {
+    echo "$name already exists"
+    exit 1
+}
+
+need() { # need <tool> [brew-pkg] [apt-pkgs]
+    command -v "$1" >/dev/null && return
+    if [[ $OSTYPE == darwin* ]]; then
+        cmd="brew install ${2:-$1}"
+    else
+        cmd="sudo apt install ${3:-${2:-$1}}"
+    fi
+    if [ -t 0 ]; then
+        read -rp "$1 is missing. Run '$cmd'? [y/N] " yn
+        [[ $yn == [yY] ]] && eval "$cmd" && command -v "$1" >/dev/null && return
+    fi
+    echo "$1 is required. Install it with: $cmd" >&2
+    exit 1
+}
+
+need git
+command -v pnpm >/dev/null || need npm node "nodejs npm"
+
+mkdir -p "$name/src"
+cd "$name"
+git init -q
+
+cat >package.json <<EOF
+{
+  "name": "$name",
+  "private": true,
+  "scripts": {
+    "studio": "remotion studio src/index.ts",
+    "render": "remotion render src/index.ts Main out/Main.mp4",
+    "typecheck": "tsc --noEmit"
+  },
+  "pnpm": { "onlyBuiltDependencies": ["esbuild"] }
+}
+EOF
+
+cat >tsconfig.json <<'EOF'
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "ESNext",
+    "moduleResolution": "bundler",
+    "jsx": "react-jsx",
+    "strict": true,
+    "noEmit": true,
+    "skipLibCheck": true
+  },
+  "include": ["src"]
+}
+EOF
+
+printf 'node_modules\nout\n' >.gitignore
+
+cat >src/theme.ts <<'EOF'
+export const theme = {
+  background: '#0f172a',
+  text: 'white',
+  fontFamily: 'sans-serif',
+} as const;
+
+export const video = {
+  fps: 30,
+  width: 1920,
+  height: 1080,
+} as const;
+EOF
+
+cat >src/index.ts <<'EOF'
+import {registerRoot} from 'remotion';
+import {Root} from './Root';
+
+registerRoot(Root);
+EOF
+
+cat >src/Root.tsx <<'EOF'
+import type {FC} from 'react';
+import {Composition} from 'remotion';
+import {Main} from './Main';
+import {video} from './theme';
+
+export const Root: FC = () => (
+  <Composition
+    id="Main"
+    component={Main}
+    durationInFrames={90}
+    fps={video.fps}
+    width={video.width}
+    height={video.height}
+  />
+);
+EOF
+
+cat >src/Main.tsx <<'EOF'
+import type {FC} from 'react';
+import {AbsoluteFill} from 'remotion';
+import {theme} from './theme';
+
+export const Main: FC = () => (
+  <AbsoluteFill style={{backgroundColor: theme.background}} />
+);
+EOF
+
+if command -v pnpm >/dev/null; then
+    pnpm add --reporter=silent remotion @remotion/cli react react-dom
+    pnpm add --reporter=silent -D typescript @types/react
+    run="pnpm"
+else
+    export npm_config_loglevel=error npm_config_audit=false npm_config_fund=false
+    npm add remotion @remotion/cli react react-dom
+    npm add -D typescript @types/react
+    run="npm run"
+fi
+
+echo "Done: cd $name && $run studio"

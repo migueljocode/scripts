@@ -1,0 +1,296 @@
+#!/usr/bin/env python3
+"""gpatch: snapshot the current directory as compact, AI-ready context."""
+
+from __future__ import annotations
+
+import argparse
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+from dataclasses import dataclass, field
+from pathlib import Path
+
+IGNORE_FILE = ".gpatchignore"
+SNIFF_BYTES = 8192
+CHARS_PER_TOKEN = 4
+IS_MAC = sys.platform == "darwin"
+SHELL_ENV = "macOS, zsh" if IS_MAC else "Ubuntu, bash"
+INSTALL_CMD = "brew install" if IS_MAC else "sudo apt install"
+
+# gitignore syntax, seeded as the lowest-priority rules: a project's .gpatchignore can override
+# them (e.g. "!bin" to keep a scripts folder).
+DEFAULT_EXCLUDES = """\
+.git
+.DS_Store
+bin
+obj
+publish
+node_modules
+__pycache__
+.venv
+.vs
+.idea
+*.lock
+*-lock.json
+*-lock.yaml
+*.lock.json
+*.min.js
+*.min.css
+*.map
+.env
+.env.*
+!.env.example
+.npmrc
+.netrc
+*.pem
+*.key
+"""
+
+# High-confidence credential shapes. A match omits the whole file from the snapshot.
+SECRET_PATTERN = re.compile(
+    r"-----BEGIN [A-Z ]*PRIVATE KEY-----"
+    r"|\bAKIA[0-9A-Z]{16}\b"
+    r"|\bgh[pousr]_[A-Za-z0-9]{36,}"
+    r"|\bxox[abprs]-[A-Za-z0-9-]{10,}"
+    r"|\bAIza[0-9A-Za-z_-]{35}"
+    r"|\bsk-(?:ant-|proj-)?[A-Za-z0-9_-]{32,}"
+)
+
+WAYLAND_COPY = ["wl-copy"]
+X11_COPY = (["xclip", "-selection", "clipboard"], ["xsel", "--clipboard", "--input"])
+
+PROMPT = f"""\
+You are my coding agent. Below is a snapshot of my project ({SHELL_ENV}, run from project root). Each file starts with `=== path ===`.
+
+Reply format:
+- ONE bash code block I can paste into my terminal as-is. First line: `clear`. Then everything else wrapped in `( set -euo pipefail; ... )` so a failed step stops the rest. Use commands portable to {SHELL_ENV}. No script files, no follow-up steps.
+- Edits: python3 - <<'PY' using exact str.replace, asserting the old text occurs once (no regex, sed or perl). Multi-file or large changes: git apply --recount --whitespace=nowarn <<'PATCH' with a unified diff (a/ b/ paths, 1-3 lines of context). New files: mkdir -p + cat > path <<'EOF'. Deletions: rm.
+- Always quote heredoc delimiters. Never resend unchanged code.
+- Match existing whitespace and style exactly. Keep code clean (KISS, DRY, SRP, separation of concerns) and make no unrelated changes.
+- End the block with the project's build or test command when there is an obvious one.
+- No explanations. After the block, at most 2 short lines for real caveats. If the task is ambiguous or you need an omitted file, ask one short question instead of guessing.
+"""
+
+REMINDER = "Reminder: ONE bash code block (first line `clear`), no explanations."
+
+
+@dataclass
+class Snapshot:
+    files: dict[str, str] = field(default_factory=dict)
+    binaries: dict[str, int] = field(default_factory=dict)
+    oversized: list[str] = field(default_factory=list)
+    secrets: list[str] = field(default_factory=list)
+
+    @property
+    def names(self) -> list[str]:
+        return [*self.files, *self.binaries, *self.oversized, *self.secrets]
+
+
+class TooLarge(Exception):
+    """A text file above the size limit."""
+
+
+def seed_excludes(git_dir: Path) -> None:
+    exclude_file = git_dir / "info" / "exclude"
+    exclude_file.parent.mkdir(exist_ok=True)
+    exclude_file.write_text(DEFAULT_EXCLUDES, encoding="utf-8")
+
+
+def list_candidate_files(root: Path, paths: list[str]) -> list[Path]:
+    """List non-ignored files, honoring (nested) .gitignore even outside a git repo."""
+    ignore_file = root / IGNORE_FILE
+    project_excludes = [f"--exclude-from={ignore_file}"] if ignore_file.is_file() else []
+    with tempfile.TemporaryDirectory(prefix="gpatch-") as git_dir:
+        git = ["git", f"--git-dir={git_dir}", f"--work-tree={root}"]
+        subprocess.run([*git, "init", "-q"], check=True)
+        seed_excludes(Path(git_dir))
+        result = subprocess.run(
+            [*git, "ls-files", "-z", "--others", "--exclude-standard", *project_excludes, "--", *paths],
+            cwd=root, check=True, stdout=subprocess.PIPE,
+        )
+    names = (os.fsdecode(n) for n in result.stdout.split(b"\0") if n)
+    return sorted(Path(n) for n in names)
+
+
+def read_text(path: Path, max_bytes: int) -> str | None:
+    """Return the exact file text; None if binary or not UTF-8; raise TooLarge past the limit."""
+    with path.open("rb") as handle:
+        head = handle.read(SNIFF_BYTES)
+        if b"\0" in head:
+            return None
+        if max_bytes and path.stat().st_size > max_bytes:
+            raise TooLarge
+        data = head + handle.read()
+    try:
+        return data.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+
+
+def collect_files(root: Path, paths: list[str], max_bytes: int, ignore: Path | None) -> Snapshot:
+    snapshot = Snapshot()
+    for relative in list_candidate_files(root, paths):
+        full = root / relative
+        if full.is_symlink() or not full.is_file() or full == ignore:
+            continue
+        name = str(relative)
+        try:
+            text = read_text(full, max_bytes)
+        except TooLarge:
+            snapshot.oversized.append(name)
+            continue
+        except OSError:
+            continue
+        if text is None:
+            snapshot.binaries[name] = full.stat().st_size
+            continue
+        if SECRET_PATTERN.search(text):
+            snapshot.secrets.append(name)
+        else:
+            snapshot.files[name] = text
+    return snapshot
+
+
+def with_trailing_newline(text: str) -> str:
+    return text if text.endswith("\n") or not text else text + "\n"
+
+
+def human_size(size: float) -> str:
+    for unit in ("B", "KB", "MB"):
+        if size < 1024:
+            return f"{size:.0f} {unit}" if unit == "B" else f"{size:.1f} {unit}"
+        size /= 1024
+    return f"{size:.1f} GB"
+
+
+def render_context(snapshot: Snapshot, root: Path) -> str:
+    dirs = sorted({f"{p}/" for name in snapshot.names for p in Path(name).parents if str(p) != "."})
+    parts = [f"Project: {root.name}\nProject root: {root}", "Directories:\n" + "\n".join(["./", *dirs])]
+    if snapshot.binaries:
+        parts.append("Omitted (binary): " + ", ".join(f"{n} ({human_size(s)})" for n, s in snapshot.binaries.items()))
+    if snapshot.oversized:
+        parts.append("Omitted (too large): " + ", ".join(snapshot.oversized))
+    if snapshot.secrets:
+        parts.append("Omitted (possible secrets): " + ", ".join(snapshot.secrets))
+    parts += [f"=== {name} ===\n{with_trailing_newline(text)}" for name, text in snapshot.files.items()]
+    return "\n".join(parts)
+
+
+def build_payload(context: str, task: str) -> str:
+    return f"{PROMPT}\n{context}\n{REMINDER}\nTask: {task}\n"
+
+
+def estimate_tokens(text: str) -> int:
+    return len(text) // CHARS_PER_TOKEN
+
+
+def require(tool: str, package: str | None = None) -> bool:
+    """True if `tool` exists; otherwise offer to install it."""
+    if shutil.which(tool):
+        return True
+    command = f"{INSTALL_CMD} {package or tool}"
+    if sys.stdin.isatty():
+        sys.stderr.write(f"gpatch: '{tool}' is missing. Run `{command}`? [y/N] ")
+        if input().strip().lower() == "y":
+            subprocess.run(command, shell=True)
+            if shutil.which(tool):
+                return True
+    print(f"gpatch: '{tool}' not found. Install it with: {command}", file=sys.stderr)
+    return False
+
+
+def clipboard_commands() -> list[list[str]]:
+    if IS_MAC:
+        return [["pbcopy"]]
+    if os.environ.get("WAYLAND_DISPLAY"):
+        return [WAYLAND_COPY, *X11_COPY]
+    return [*X11_COPY, WAYLAND_COPY]
+
+
+def ensure_clipboard() -> None:
+    """Linux only: offer a clipboard tool; without one, output falls back to stdout."""
+    if IS_MAC or any(shutil.which(cmd[0]) for cmd in clipboard_commands()):
+        return
+    require(*(("wl-copy", "wl-clipboard") if os.environ.get("WAYLAND_DISPLAY") else ("xclip",)))
+
+
+def copy_to_clipboard(text: str) -> bool:
+    env = {**os.environ, "LANG": "en_US.UTF-8"}  # pbcopy mangles non-ASCII without a UTF-8 locale
+    for cmd in clipboard_commands():
+        if not shutil.which(cmd[0]):
+            continue
+        result = subprocess.run(
+            cmd, input=text.encode(), env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        if result.returncode == 0:
+            return True
+    return False
+
+
+def deliver(text: str, output: Path | None, to_stdout: bool) -> str:
+    if output:
+        output.write_text(text, encoding="utf-8")
+        return f"written to {output}"
+    if to_stdout:
+        sys.stdout.write(text)
+        return "printed to stdout"
+    if copy_to_clipboard(text):
+        return "copied to clipboard"
+    sys.stdout.write(text)
+    return "no working clipboard tool, printed to stdout"
+
+
+def print_heaviest(files: dict[str, str], limit: int = 10) -> None:
+    for name, text in sorted(files.items(), key=lambda item: len(item[1]), reverse=True)[:limit]:
+        print(f"  ~{estimate_tokens(text):>7,}  {name}", file=sys.stderr)
+
+
+def print_binaries(binaries: dict[str, int]) -> None:
+    print(f"gpatch: {len(binaries)} binary files omitted:", file=sys.stderr)
+    for name, size in sorted(binaries.items(), key=lambda item: item[1], reverse=True):
+        print(f"  {human_size(size):>9}  {name}", file=sys.stderr)
+
+
+def report(snapshot: Snapshot, payload: str, status: str, verbose: bool) -> None:
+    omitted = len(snapshot.oversized) + len(snapshot.secrets) + len(snapshot.binaries)
+    note = f" ({omitted} omitted)" if omitted else ""
+    print(f"gpatch: {len(snapshot.files)} files{note}, ~{estimate_tokens(payload):,} tokens, {status}", file=sys.stderr)
+    if snapshot.secrets:
+        print("gpatch: possible secrets omitted: " + ", ".join(snapshot.secrets), file=sys.stderr)
+    if verbose:
+        print_heaviest(snapshot.files)
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Snapshot the current directory as compact AI context.")
+    parser.add_argument("task", nargs="?", default="", help="What the AI should do (appended to the prompt).")
+    parser.add_argument("paths", nargs="*", help="Only include these files, directories or git pathspecs (default: everything).")
+    parser.add_argument("-o", "--output", type=Path, help="Write to a file instead of the clipboard.")
+    parser.add_argument("--stdout", action="store_true", help="Print instead of copying.")
+    parser.add_argument("--max-kb", type=int, default=100, help="Skip files larger than this in KB (default: 100, 0 = no limit).")
+    parser.add_argument("-v", "--verbose", action="store_true", help="List the heaviest files by estimated tokens.")
+    return parser.parse_intermixed_args()
+
+
+def main() -> int:
+    args = parse_args()
+    if not require("git"):
+        return 1
+    root = Path.cwd().resolve()
+    output = args.output.resolve() if args.output else None
+
+    snapshot = collect_files(root, args.paths, args.max_kb * 1024, output)
+    payload = build_payload(render_context(snapshot, root), args.task)
+    if not (output or args.stdout):
+        ensure_clipboard()
+    status = deliver(payload, output, args.stdout)
+
+    report(snapshot, payload, status, args.verbose)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
